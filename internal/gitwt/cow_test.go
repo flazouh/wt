@@ -216,6 +216,9 @@ func TestThePostCheckoutHookRunsAsItDoesForAPlainWorktree(t *testing.T) {
 }
 
 func hookParity(t *testing.T, relative bool) {
+	// An agent's shell sets this, which hid a hook that was handed one too many.
+	t.Setenv("GIT_EDITOR", "")
+	os.Unsetenv("GIT_EDITOR")
 	f := newFixture(t)
 	log := filepath.Join(t.TempDir(), "log")
 	hook := fmt.Sprintf("#!/bin/sh\n{ echo \"$*\" $(ls | wc -l); env | sed -n '/^GIT_EXEC_PATH/d;s/^\\(GIT_[A-Z_]*\\)=.*/\\1/p' | sort; } >> %q\n", log)

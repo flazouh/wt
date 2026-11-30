@@ -66,7 +66,7 @@ func (g *Git) postCheckout(path string) error {
 	args := []string{strings.Repeat("0", len(head)), head, "1"}
 	run := func(name string, args ...string) error {
 		cmd := exec.Command(name, args...)
-		cmd.Dir, cmd.Env = path, append(os.Environ(), "GIT_EDITOR=:", "GIT_PREFIX=")
+		cmd.Dir, cmd.Env = path, append(os.Environ(), "GIT_PREFIX=")
 		return cmd.Run()
 	}
 	err = run(hook, args...)
