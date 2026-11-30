@@ -1,0 +1,216 @@
+package gitwt
+
+import (
+	"bytes"
+	"fmt"
+	"io/fs"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"runtime"
+	"strings"
+	"sync"
+)
+
+// checkOut runs a `git worktree add` with the given arguments, sharing disk
+// blocks with the main checkout where the volume can.
+//
+// Cloning never decides what the worktree holds. Git records the commit in the
+// index, hashes every clone, and `reset --hard` writes each file that is missing
+// or differs, so a wrong clone costs a write and not a wrong file.
+func (g *Git) checkOut(path string, args ...string) error {
+	add := []string{"worktree", "add"}
+	modes, ok := g.canShare(filepath.Dir(path))
+	if !ok {
+		_, err := g.run(g.Repo, append(add, args...)...)
+		return err
+	}
+	if _, err := g.run(g.Repo, append(append(add, "--no-checkout"), args...)...); err != nil {
+		return err
+	}
+	if err := g.populate(path, modes); err != nil {
+		// Git removes a worktree whose checkout failed. This one was made a
+		// moment ago by this call, so nothing in it can be anyone's work.
+		_, _ = g.run(g.Repo, "worktree", "remove", "--force", path)
+		return err
+	}
+	// --no-checkout makes git skip the hook it runs after a checkout.
+	head, err := g.run(path, "rev-parse", "HEAD")
+	if err != nil {
+		return err
+	}
+	head = strings.TrimSpace(head)
+	_, err = g.run(path, "hook", "run", "--ignore-missing", "post-checkout", "--",
+		strings.Repeat("0", len(head)), head, "1")
+	return err
+}
+
+func (g *Git) populate(path string, modes modes) error {
+	if _, err := g.run(path, "read-tree", "HEAD"); err != nil {
+		return err
+	}
+	if files, err := g.shareable(path); err == nil && len(files) > 0 {
+		cloneAll(g.Repo, path, files, modes)
+		// Exits non-zero when a file needs an update, which is the question
+		// being asked and not a failure.
+		_, _ = g.run(path, "update-index", "-q", "--really-refresh")
+	}
+	_, err := g.run(path, "reset", "--hard", "--quiet", "--no-recurse-submodules")
+	return err
+}
+
+// modes are the permissions a checkout gives a new file under this umask.
+type modes struct{ plain, exec fs.FileMode }
+
+func (m modes) allow(info fs.FileInfo, executable bool) bool {
+	if executable {
+		return info.Mode() == m.exec
+	}
+	return info.Mode() == m.plain
+}
+
+// canShare reports whether a checkout into parent may clone files from the main
+// checkout. Every doubt answers no, and then git does all of it.
+func (g *Git) canShare(parent string) (modes, bool) {
+	for _, name := range []string{"GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE"} {
+		if os.Getenv(name) != "" {
+			return modes{}, false
+		}
+	}
+	// `git hook run` arrived in 2.36.
+	var major, minor int
+	out, err := g.run(g.Repo, "version")
+	if err != nil {
+		return modes{}, false
+	}
+	if _, err := fmt.Sscanf(out, "git version %d.%d", &major, &minor); err != nil || major < 2 || major == 2 && minor < 36 {
+		return modes{}, false
+	}
+	// Each of these changes which bytes or which files a checkout writes.
+	for key, value := range map[string]string{"core.autocrlf": "false", "core.eol": "lf", "core.sparseCheckout": "false", "core.fileMode": "true"} {
+		if out, err := g.run(g.Repo, "config", "--get", key); err == nil && strings.TrimSpace(out) != value {
+			return modes{}, false
+		}
+	}
+	return probe(g.Repo, parent)
+}
+
+// probe clones a file from the main checkout's volume into the pool's.
+func probe(repo, parent string) (modes, bool) {
+	src, dst := filepath.Join(repo, ".git", fmt.Sprintf("wt-probe-%d", os.Getpid())), filepath.Join(parent, fmt.Sprintf(".wt-probe-%d", os.Getpid()))
+	defer os.Remove(src)
+	defer os.Remove(dst)
+	file, err := os.OpenFile(src, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o777)
+	if err != nil {
+		return modes{}, false
+	}
+	info, err := file.Stat()
+	if closeErr := file.Close(); err != nil || closeErr != nil || clone(src, dst) != nil {
+		return modes{}, false
+	}
+	return modes{plain: info.Mode() &^ 0o111, exec: info.Mode()}, true
+}
+
+type shared struct {
+	path       string
+	executable bool
+}
+
+// shareable lists the files whose bytes in the main checkout should be the bytes
+// a checkout of path's HEAD would write: the same blob, unmodified as far as git
+// knows, and not converted on the way out.
+func (g *Git) shareable(path string) ([]shared, error) {
+	want, err := g.index(path)
+	if err != nil {
+		return nil, err
+	}
+	have, err := g.index(g.Repo)
+	if err != nil {
+		return nil, err
+	}
+	changed, err := g.run(g.Repo, "diff-files", "--name-only", "-z")
+	if err != nil {
+		return nil, err
+	}
+	for _, name := range strings.Split(changed, "\x00") {
+		delete(have, name)
+	}
+	var names bytes.Buffer
+	for name, entry := range want {
+		if have[name] != entry {
+			delete(want, name)
+			continue
+		}
+		names.WriteString(name)
+		names.WriteByte(0)
+	}
+	// --cached, because the new worktree has no .gitattributes on disk yet.
+	cmd := exec.Command(g.Binary, "check-attr", "--cached", "--stdin", "-z", "filter", "ident", "working-tree-encoding", "eol", "crlf")
+	cmd.Dir, cmd.Stdin = path, &names
+	out, err := cmd.Output()
+	if err != nil {
+		return nil, fmt.Errorf("git check-attr: %w", err)
+	}
+	fields := strings.Split(string(out), "\x00")
+	for i := 0; i+2 < len(fields); i += 3 {
+		if converts(fields[i+1], fields[i+2]) {
+			delete(want, fields[i])
+		}
+	}
+	files := make([]shared, 0, len(want))
+	for name, entry := range want {
+		files = append(files, shared{name, strings.HasPrefix(entry, "100755")})
+	}
+	return files, nil
+}
+
+func converts(attr, value string) bool {
+	switch value {
+	case "unspecified", "unset":
+		return false
+	}
+	return attr != "eol" || value != "lf"
+}
+
+// index maps each regular file in dir's index to its mode and blob.
+func (g *Git) index(dir string) (map[string]string, error) {
+	out, err := g.run(dir, "ls-files", "-s", "-z")
+	if err != nil {
+		return nil, err
+	}
+	entries := map[string]string{}
+	for _, record := range strings.Split(out, "\x00") {
+		meta, name, ok := strings.Cut(record, "\t")
+		if ok && strings.HasPrefix(meta, "100") && strings.HasSuffix(meta, " 0") {
+			entries[name] = meta
+		}
+	}
+	return entries, nil
+}
+
+// cloneAll clones what it can. A file it cannot clone is one git writes.
+func cloneAll(from, to string, files []shared, modes modes) {
+	work := make(chan shared)
+	var wg sync.WaitGroup
+	for range min(runtime.NumCPU(), 8) {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for file := range work {
+				src, dst := filepath.Join(from, file.path), filepath.Join(to, file.path)
+				info, err := os.Lstat(src)
+				if err != nil || !modes.allow(info, file.executable) || !cloneable(info) {
+					continue
+				}
+				if os.MkdirAll(filepath.Dir(dst), 0o777) == nil {
+					_ = clone(src, dst)
+				}
+			}
+		}()
+	}
+	for _, file := range files {
+		work <- file
+	}
+	close(work)
+	wg.Wait()
+}
