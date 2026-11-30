@@ -277,3 +277,16 @@ func TestAFileWithOtherLineEndingsIsWrittenByGit(t *testing.T) {
 	f.git("add", "-A")
 	f.same(want, f.take("feature/crlf", "main"))
 }
+
+// A take killed half way leaves an entry git still lists. The pool removes the
+// directory and takes the slot again.
+func TestAnInterruptedTakeDoesNotBlockTheNextOne(t *testing.T) {
+	f := newFixture(t)
+	want := f.plain("main")
+	path := filepath.Join(f.base, "take", "feature/again")
+	f.git("worktree", "add", "-q", "--no-checkout", "-b", "feature/again", path, "main")
+	if err := os.RemoveAll(path); err != nil {
+		t.Fatal(err)
+	}
+	f.same(want, f.take("feature/again", "main"))
+}

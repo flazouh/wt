@@ -47,6 +47,18 @@ Output is [TOON](https://toonformat.dev/) on stdout, errors included, so an
 agent reads success and failure through the same channel. Exit codes are 0 for
 success including no-ops, 1 for failure, 2 for usage.
 
+## Disk
+
+On APFS a new worktree shares disk blocks with the main checkout. `wt` clones
+each tracked file that both hold, and git hashes every clone and rewrites any
+that differs, so the worktree is the one `git worktree add` makes. Uncommitted
+and untracked files are never copied. Elsewhere, and in a repository with
+`core.autocrlf`, sparse checkout or hooks named in config, git writes every file.
+
+Measured on an M-series Mac, on a separate APFS image: a 24,748-file repository
+went from 484 MB per worktree to 15 MB, and a take of it from about 2.7 s to
+about 4.1 s, because git reads each clone to hash it.
+
 ## When a slot is recycled
 
 A `take` reuses an idle slot already on the branch, then creates a slot while

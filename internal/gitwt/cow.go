@@ -5,10 +5,12 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"maps"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -192,11 +194,10 @@ func (g *Git) shareable(path string) ([]shared, error) {
 			delete(want, fields[i])
 		}
 	}
-	files := make([]shared, 0, len(want))
-	for _, file := range want {
-		files = append(files, file)
-	}
-	return files, nil
+	// In path order: APFS took ten times as long to clone in map order.
+	return slices.SortedFunc(maps.Values(want), func(a, b shared) int {
+		return strings.Compare(a.path, b.path)
+	}), nil
 }
 
 func converts(attr, value string) bool {
@@ -226,9 +227,16 @@ func (g *Git) index(dir string) (map[string]string, error) {
 // cloneAll clones what it can. A file it cannot clone is one git writes. A size
 // other than the blob's means line endings git ignores when it hashes.
 func cloneAll(from, to string, files []shared, modes modes) {
+	made := ""
+	for _, file := range files {
+		if dir := filepath.Dir(file.path); dir != made {
+			made = dir
+			_ = os.MkdirAll(filepath.Join(to, dir), 0o777)
+		}
+	}
 	work := make(chan shared)
 	var wg sync.WaitGroup
-	for range min(runtime.NumCPU(), 8) {
+	for range min(runtime.NumCPU()*2, 8) {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
@@ -238,8 +246,10 @@ func cloneAll(from, to string, files []shared, modes modes) {
 				if err != nil || info.Size() != file.size || !modes.allow(info, file.executable) || !cloneable(info) {
 					continue
 				}
-				if os.MkdirAll(filepath.Dir(dst), 0o777) == nil {
-					_ = clone(src, dst)
+				if clone(src, dst) == nil {
+					// A clone is a new file that nothing has cached, and git
+					// hashes on one core, so it would wait for each read.
+					_, _ = os.ReadFile(dst)
 				}
 			}
 		}()
