@@ -2,14 +2,17 @@ package gitwt
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
 	"io/fs"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 )
 
 // checkOut runs a `git worktree add` with the given arguments, sharing disk
@@ -34,15 +37,44 @@ func (g *Git) checkOut(path string, args ...string) error {
 		_, _ = g.run(g.Repo, "worktree", "remove", "--force", path)
 		return err
 	}
-	// --no-checkout makes git skip the hook it runs after a checkout.
+	return g.postCheckout(path)
+}
+
+// postCheckout runs the hook that --no-checkout makes git skip. Not through
+// `git hook run`: that exports GIT_DIR, which sends every git command in the
+// hook to this worktree, and looks for a relative core.hooksPath inside the new
+// worktree, where an ignored hooks directory does not exist yet.
+func (g *Git) postCheckout(path string) error {
+	hook, err := g.run(g.Repo, "rev-parse", "--git-path", "hooks/post-checkout")
+	if err != nil {
+		return err
+	}
+	hook = strings.TrimSuffix(hook, "\n")
+	if !filepath.IsAbs(hook) {
+		hook = filepath.Join(g.Repo, hook)
+	}
+	if info, err := os.Stat(hook); err != nil || info.Mode()&0o111 == 0 {
+		return nil
+	}
 	head, err := g.run(path, "rev-parse", "HEAD")
 	if err != nil {
 		return err
 	}
 	head = strings.TrimSpace(head)
-	_, err = g.run(path, "hook", "run", "--ignore-missing", "post-checkout", "--",
-		strings.Repeat("0", len(head)), head, "1")
-	return err
+	args := []string{strings.Repeat("0", len(head)), head, "1"}
+	run := func(name string, args ...string) error {
+		cmd := exec.Command(name, args...)
+		cmd.Dir, cmd.Env = path, append(os.Environ(), "GIT_EDITOR=:", "GIT_PREFIX=")
+		return cmd.Run()
+	}
+	err = run(hook, args...)
+	if errors.Is(err, syscall.ENOEXEC) {
+		err = run("/bin/sh", append([]string{hook}, args...)...)
+	}
+	if err != nil {
+		return fmt.Errorf("post-checkout hook: %w", err)
+	}
+	return nil
 }
 
 func (g *Git) populate(path string, modes modes) error {
@@ -77,13 +109,8 @@ func (g *Git) canShare(parent string) (modes, bool) {
 			return modes{}, false
 		}
 	}
-	// `git hook run` arrived in 2.36.
-	var major, minor int
-	out, err := g.run(g.Repo, "version")
-	if err != nil {
-		return modes{}, false
-	}
-	if _, err := fmt.Sscanf(out, "git version %d.%d", &major, &minor); err != nil || major < 2 || major == 2 && minor < 36 {
+	// Hooks named in config, git 2.54 and later, are git's to run.
+	if out, _ := g.run(g.Repo, "config", "--get-regexp", `^hook\..*\.event$`); out != "" {
 		return modes{}, false
 	}
 	// Each of these changes which bytes or which files a checkout writes.
@@ -114,16 +141,13 @@ func probe(repo, parent string) (modes, bool) {
 type shared struct {
 	path       string
 	executable bool
+	size       int64
 }
 
 // shareable lists the files whose bytes in the main checkout should be the bytes
 // a checkout of path's HEAD would write: the same blob, unmodified as far as git
 // knows, and not converted on the way out.
 func (g *Git) shareable(path string) ([]shared, error) {
-	want, err := g.index(path)
-	if err != nil {
-		return nil, err
-	}
 	have, err := g.index(g.Repo)
 	if err != nil {
 		return nil, err
@@ -136,11 +160,22 @@ func (g *Git) shareable(path string) ([]shared, error) {
 		delete(have, name)
 	}
 	var names bytes.Buffer
-	for name, entry := range want {
-		if have[name] != entry {
-			delete(want, name)
+	tree, err := g.run(path, "ls-tree", "-r", "-l", "-z", "HEAD")
+	if err != nil {
+		return nil, err
+	}
+	want := map[string]shared{}
+	for _, record := range strings.Split(tree, "\x00") {
+		meta, name, _ := strings.Cut(record, "\t")
+		fields := strings.Fields(meta) // mode, type, blob, size
+		if len(fields) != 4 || have[name] != fields[0]+" "+fields[2] {
 			continue
 		}
+		size, err := strconv.ParseInt(fields[3], 10, 64)
+		if err != nil {
+			continue
+		}
+		want[name] = shared{name, fields[0] == "100755", size}
 		names.WriteString(name)
 		names.WriteByte(0)
 	}
@@ -158,8 +193,8 @@ func (g *Git) shareable(path string) ([]shared, error) {
 		}
 	}
 	files := make([]shared, 0, len(want))
-	for name, entry := range want {
-		files = append(files, shared{name, strings.HasPrefix(entry, "100755")})
+	for _, file := range want {
+		files = append(files, file)
 	}
 	return files, nil
 }
@@ -182,13 +217,14 @@ func (g *Git) index(dir string) (map[string]string, error) {
 	for _, record := range strings.Split(out, "\x00") {
 		meta, name, ok := strings.Cut(record, "\t")
 		if ok && strings.HasPrefix(meta, "100") && strings.HasSuffix(meta, " 0") {
-			entries[name] = meta
+			entries[name] = strings.TrimSuffix(meta, " 0")
 		}
 	}
 	return entries, nil
 }
 
-// cloneAll clones what it can. A file it cannot clone is one git writes.
+// cloneAll clones what it can. A file it cannot clone is one git writes. A size
+// other than the blob's means line endings git ignores when it hashes.
 func cloneAll(from, to string, files []shared, modes modes) {
 	work := make(chan shared)
 	var wg sync.WaitGroup
@@ -199,7 +235,7 @@ func cloneAll(from, to string, files []shared, modes modes) {
 			for file := range work {
 				src, dst := filepath.Join(from, file.path), filepath.Join(to, file.path)
 				info, err := os.Lstat(src)
-				if err != nil || !modes.allow(info, file.executable) || !cloneable(info) {
+				if err != nil || info.Size() != file.size || !modes.allow(info, file.executable) || !cloneable(info) {
 					continue
 				}
 				if os.MkdirAll(filepath.Dir(dst), 0o777) == nil {

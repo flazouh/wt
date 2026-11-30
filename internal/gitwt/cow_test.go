@@ -210,11 +210,21 @@ func TestASubmoduleEqualsAPlainOne(t *testing.T) {
 // The hook is where a repository refuses or prepares a worktree, so it has to
 // run once, after the files are there, with the arguments git gives it.
 func TestThePostCheckoutHookRunsAsItDoesForAPlainWorktree(t *testing.T) {
+	for name, relative := range map[string]bool{"in .git": false, "in a relative core.hooksPath": true} {
+		t.Run(name, func(t *testing.T) { hookParity(t, relative) })
+	}
+}
+
+func hookParity(t *testing.T, relative bool) {
 	f := newFixture(t)
 	log := filepath.Join(t.TempDir(), "log")
-	hook := fmt.Sprintf("#!/bin/sh\nprintf '%%s %%s\\n' \"$*\" \"$(ls | wc -l | tr -d ' ')\" >> %q\n", log)
-	if err := os.WriteFile(filepath.Join(f.dir, ".git", "hooks", "post-checkout"), []byte(hook), 0o755); err != nil {
-		t.Fatal(err)
+	hook := fmt.Sprintf("#!/bin/sh\n{ echo \"$*\" $(ls | wc -l); env | sed -n '/^GIT_EXEC_PATH/d;s/^\\(GIT_[A-Z_]*\\)=.*/\\1/p' | sort; } >> %q\n", log)
+	if relative {
+		f.git("config", "core.hooksPath", "untracked-hooks")
+		f.write(".git/info/exclude", "untracked-hooks\n", 0o644)
+		f.write("untracked-hooks/post-checkout", hook, 0o755)
+	} else {
+		f.write(".git/hooks/post-checkout", hook, 0o755)
 	}
 	f.plain("main")
 	want, err := os.ReadFile(log)
@@ -253,4 +263,17 @@ func TestABranchInUseElsewhereFailsAndLeavesNothing(t *testing.T) {
 	if _, err := os.Stat(path); !os.IsNotExist(err) {
 		t.Fatalf("a failed take left %s behind: %v", path, err)
 	}
+}
+
+// A file saved with CRLF under `text` is clean to git, which normalises it
+// before hashing, but a checkout writes LF.
+func TestAFileWithOtherLineEndingsIsWrittenByGit(t *testing.T) {
+	f := newFixture(t)
+	f.write(".gitattributes", "* text\n", 0o644)
+	f.git("add", "-A")
+	f.git("commit", "-qm", "text")
+	want := f.plain("main")
+	f.write("src/a.go", strings.Repeat("package a\r\n", 2000), 0o644)
+	f.git("add", "-A")
+	f.same(want, f.take("feature/crlf", "main"))
 }
