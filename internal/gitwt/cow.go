@@ -236,7 +236,7 @@ func cloneAll(from, to string, files []shared, modes modes) {
 	}
 	work := make(chan shared)
 	var wg sync.WaitGroup
-	for range min(runtime.NumCPU()*2, 8) {
+	for range min(runtime.NumCPU(), 8) {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
