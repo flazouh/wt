@@ -55,9 +55,9 @@ that differs, so the worktree is the one `git worktree add` makes. Uncommitted
 and untracked files are never copied. Elsewhere, and in a repository with
 `core.autocrlf`, sparse checkout or hooks named in config, git writes every file.
 
-Measured on an M-series Mac, on a separate APFS image: a 24,748-file repository
-went from 484 MB per worktree to 15 MB, and a take of it from about 2.7 s to
-about 4.1 s, because git reads each clone to hash it.
+Measured on an M-series Mac, on a separate APFS image, a 24,748-file repository
+went from 484 MB per worktree to 13 MB. A take of it on the internal disk went
+from 2.6 s to 3.7 s, the median of five, because git reads each clone to hash it.
 
 ## When a slot is recycled
 
