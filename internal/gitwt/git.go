@@ -336,16 +336,18 @@ func (g *Git) Add(path, branch, base string) error {
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
 		return err
 	}
+	// Forgets a worktree an interrupted run left registered here and the pool has
+	// since removed, which git would refuse to make again.
+	if _, err := os.Lstat(path); os.IsNotExist(err) {
+		_, _ = g.run(g.Repo, "worktree", "remove", path)
+	}
 	if g.resolves(g.Repo, "refs/heads/"+branch) {
-		_, err := g.run(g.Repo, "worktree", "add", path, branch)
-		return err
+		return g.checkOut(path, path, branch)
 	}
 	if remote := "refs/remotes/origin/" + branch; g.resolves(g.Repo, remote) {
-		_, err := g.run(g.Repo, "worktree", "add", "--track", "-b", branch, path, remote)
-		return err
+		return g.checkOut(path, "--track", "-b", branch, path, remote)
 	}
-	_, err := g.run(g.Repo, "worktree", "add", "-b", branch, path, base)
-	return err
+	return g.checkOut(path, "-b", branch, path, base)
 }
 
 // Remove tears down a worktree and prunes the administrative entry.
