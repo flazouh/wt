@@ -148,7 +148,8 @@ type shared struct {
 
 // shareable lists the files whose bytes in the main checkout should be the bytes
 // a checkout of path's HEAD would write: the same blob, unmodified as far as git
-// knows, and not converted on the way out.
+// knows, and not converted on the way out. They come in path order, because APFS
+// took ten times as long to clone them in map order.
 func (g *Git) shareable(path string) ([]shared, error) {
 	have, err := g.index(g.Repo)
 	if err != nil {
@@ -161,43 +162,52 @@ func (g *Git) shareable(path string) ([]shared, error) {
 	for _, name := range strings.Split(changed, "\x00") {
 		delete(have, name)
 	}
-	var names bytes.Buffer
-	tree, err := g.run(path, "ls-tree", "-r", "-l", "-z", "HEAD")
+	want, err := g.index(path)
 	if err != nil {
 		return nil, err
 	}
-	want := map[string]shared{}
-	for _, record := range strings.Split(tree, "\x00") {
-		meta, name, _ := strings.Cut(record, "\t")
-		fields := strings.Fields(meta) // mode, type, blob, size
-		if len(fields) != 4 || have[name] != fields[0]+" "+fields[2] {
+	var names, blobs bytes.Buffer
+	var files []shared
+	for _, name := range slices.Sorted(maps.Keys(want)) {
+		if have[name] != want[name] {
 			continue
 		}
-		size, err := strconv.ParseInt(fields[3], 10, 64)
-		if err != nil {
-			continue
-		}
-		want[name] = shared{name, fields[0] == "100755", size}
-		names.WriteString(name)
-		names.WriteByte(0)
+		mode, blob, _ := strings.Cut(want[name], " ")
+		files = append(files, shared{path: name, executable: mode == "100755"})
+		names.WriteString(name + "\x00")
+		blobs.WriteString(blob + "\n")
 	}
-	// --cached, because the new worktree has no .gitattributes on disk yet.
-	cmd := exec.Command(g.Binary, "check-attr", "--cached", "--stdin", "-z", "filter", "ident", "working-tree-encoding", "eol", "crlf")
-	cmd.Dir, cmd.Stdin = path, &names
+	// Only blobs that are checked out: asking for the size of one a partial
+	// clone lacks fetches it.
+	cmd := exec.Command(g.Binary, "cat-file", "--batch-check=%(objectsize)")
+	cmd.Dir, cmd.Stdin = path, &blobs
 	out, err := cmd.Output()
 	if err != nil {
+		return nil, fmt.Errorf("git cat-file: %w", err)
+	}
+	sizes := strings.Fields(string(out))
+	if len(sizes) != len(files) {
+		return nil, fmt.Errorf("git cat-file: %d sizes for %d files", len(sizes), len(files))
+	}
+	for i, size := range sizes {
+		if files[i].size, err = strconv.ParseInt(size, 10, 64); err != nil {
+			return nil, err
+		}
+	}
+	// --cached, because the new worktree has no .gitattributes on disk yet.
+	cmd = exec.Command(g.Binary, "check-attr", "--cached", "--stdin", "-z", "filter", "ident", "working-tree-encoding", "eol", "crlf")
+	cmd.Dir, cmd.Stdin = path, &names
+	if out, err = cmd.Output(); err != nil {
 		return nil, fmt.Errorf("git check-attr: %w", err)
 	}
+	converted := map[string]bool{}
 	fields := strings.Split(string(out), "\x00")
 	for i := 0; i+2 < len(fields); i += 3 {
 		if converts(fields[i+1], fields[i+2]) {
-			delete(want, fields[i])
+			converted[fields[i]] = true
 		}
 	}
-	// In path order: APFS took ten times as long to clone in map order.
-	return slices.SortedFunc(maps.Values(want), func(a, b shared) int {
-		return strings.Compare(a.path, b.path)
-	}), nil
+	return slices.DeleteFunc(files, func(f shared) bool { return converted[f.path] }), nil
 }
 
 func converts(attr, value string) bool {

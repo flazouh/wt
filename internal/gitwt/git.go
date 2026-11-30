@@ -336,9 +336,11 @@ func (g *Git) Add(path, branch, base string) error {
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
 		return err
 	}
-	// Forgets a worktree an interrupted run left registered and the pool has
+	// Forgets a worktree an interrupted run left registered here and the pool has
 	// since removed, which git would refuse to make again.
-	_, _ = g.run(g.Repo, "worktree", "prune")
+	if _, err := os.Lstat(path); os.IsNotExist(err) {
+		_, _ = g.run(g.Repo, "worktree", "remove", path)
+	}
 	if g.resolves(g.Repo, "refs/heads/"+branch) {
 		return g.checkOut(path, path, branch)
 	}
